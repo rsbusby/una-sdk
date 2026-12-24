@@ -62,6 +62,7 @@ enum TEXTS
     T_TEXT_COLON,
     T_TEXT_START,
     T_TEXT_RECENT,
+    T_TEXT_OPEN,
     NUMBER_OF_TEXT_KEYS
 };
 

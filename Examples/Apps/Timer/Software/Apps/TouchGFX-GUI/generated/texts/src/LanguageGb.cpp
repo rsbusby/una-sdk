@@ -59,5 +59,6 @@ KEEP extern const uint32_t indicesGb[] TEXT_LOCATION_FLASH_ATTRIBUTE = {
     174, // T_TEXT_SECS: "Secs."
     210, // T_TEXT_COLON: ":"
     180, // T_TEXT_START: "Start"
-    135  // T_TEXT_RECENT: "Recent"
+    135, // T_TEXT_RECENT: "Recent"
+    212  // T_TEXT_OPEN: "Open"
 };

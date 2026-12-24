@@ -157,6 +157,9 @@
       <Text Id="TEXT_RECENT" Alignment="Left" TypographyId="Poppins_Regular_18">
         <Translation Language="GB">Recent</Translation>
       </Text>
+      <Text Id="TEXT_OPEN" Alignment="Left" TypographyId="Poppins_Regular_18">
+        <Translation Language="GB">Open</Translation>
+      </Text>
     </TextGroup>
     <TextGroup Id="Unsorted" />
   </Texts>

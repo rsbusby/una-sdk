@@ -56,6 +56,32 @@ void MenuView::setupScreen()
     orbitMenu.setSelected(0);
     orbitMenu.setAnimationEndedCallback(mAnimEndedCb);
     syncActionVisuals();
+    mShowingRunning = false;
+    syncRunning();
+}
+
+void MenuView::handleTickEvent()
+{
+    MenuViewBase::handleTickEvent();
+    syncRunning();
+}
+
+void MenuView::syncRunning()
+{
+    const bool running = presenter->isTimerActive();
+    if (running != mShowingRunning) {
+        mShowingRunning = running;
+        mShownSec = 0xFFFFFFFFu;
+        orbitMenu.setEntryLabel(Timer::ACTION_START, running ? T_TEXT_OPEN : T_TEXT_START);
+    }
+
+    // Ceil to seconds, as the Running screen does.
+    const uint32_t sec = running ? (presenter->getRemainingMs() + 999u) / 1000u
+                                 : presenter->getEditDurationSec();
+    if (sec != mShownSec) {
+        mShownSec = sec;
+        setValue(static_cast<uint16_t>(sec));
+    }
 }
 
 void MenuView::tearDownScreen()
@@ -121,7 +147,9 @@ void MenuView::confirm()
 {
     switch (orbitMenu.getSelected()) {
     case Timer::ACTION_START:
-        presenter->startTimer();
+        if (!presenter->isTimerActive()) {   // running: "Open" just shows the countdown
+            presenter->startTimer();
+        }
         application().gotoRunningScreenNoTransition();
         break;
     case Timer::ACTION_EDIT:

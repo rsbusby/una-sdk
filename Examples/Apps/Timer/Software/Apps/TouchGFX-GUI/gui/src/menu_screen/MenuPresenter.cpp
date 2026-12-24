@@ -9,7 +9,8 @@ MenuPresenter::MenuPresenter(MenuView& v)
 void MenuPresenter::activate()
 {
     model->resetIdleTimer();
-    view.setValue(model->getEditTimer().durationSec);
+    // The value label is owned by MenuView::syncRunning (set duration, or the
+    // remaining time of an active countdown).
 }
 
 void MenuPresenter::deactivate()

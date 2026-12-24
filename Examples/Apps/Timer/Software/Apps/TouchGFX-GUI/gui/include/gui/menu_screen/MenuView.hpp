@@ -21,6 +21,7 @@ public:
     virtual ~MenuView() {}
     virtual void setupScreen();
     virtual void tearDownScreen();
+    virtual void handleTickEvent() override;
 
     /** @brief Show the timer value acted on, formatted MM:SS. */
     void setValue(uint16_t durationSec);
@@ -36,6 +37,12 @@ private:
      * a grey pill when Delete is centred on a (non-deletable) preset.
      */
     void syncActionVisuals();
+    /** @brief While a countdown runs or is paused: Start becomes Open and the value label shows
+     *  the remaining time; otherwise Start and the timer's set duration. */
+    void syncRunning();
+
+    bool     mShowingRunning = false;
+    uint32_t mShownSec       = 0xFFFFFFFFu;
 
     static const int16_t kCount = 3;   ///< Start / Edit / Delete.
 

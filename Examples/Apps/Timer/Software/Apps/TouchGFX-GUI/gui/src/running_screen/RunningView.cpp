@@ -87,7 +87,8 @@ void RunningView::handleKeyEvent(uint8_t key)
         presenter->reset();
     }
     else if (key == SDK::GUI::Button::R2) {
-        // Leave the GUI running in the background (service keeps counting).
-        presenter->exit();
+        // Back opens the timer's Menu without touching the countdown (running or
+        // paused); a second Back there returns to Main. Up still stops a paused timer.
+        application().gotoMenuScreenNoTransition();
     }
 }

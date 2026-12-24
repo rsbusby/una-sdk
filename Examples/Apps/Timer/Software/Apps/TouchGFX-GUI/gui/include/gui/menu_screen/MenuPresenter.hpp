@@ -29,6 +29,19 @@ public:
     /** @brief Ask Main to re-select the edit timer when we return to it (R2). */
     void prepareReturnToMain() { model->requestRestoreSelection(model->editTimerIndex()); }
 
+    /** @brief True while a countdown is running or paused (Menu then offers Open, not Start). */
+    bool isTimerActive() const
+    {
+        const TimerState s = model->getState();
+        return s == TimerState::RUNNING || s == TimerState::PAUSED;
+    }
+
+    /** @brief Remaining countdown in milliseconds, extrapolated locally. */
+    uint32_t getRemainingMs() const { return model->getRemainingMs(); }
+
+    /** @brief Duration of the timer being acted on, in seconds. */
+    uint16_t getEditDurationSec() const { return model->getEditTimer().durationSec; }
+
     /** @brief True when the timer being acted on is a preset (not deletable). */
     bool isEditPreset() const { return model->isPreset(model->getEditTimer()); }
 
