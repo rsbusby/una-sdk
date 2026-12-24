@@ -9,6 +9,7 @@ headless runs"). See Docs/watch-automation.md.
 
     una_watch.py info
     una_watch.py install Output/MyApp_1.2.0.uapp
+    una_watch.py uninstall MyApp
     una_watch.py launch MyApp
     una_watch.py screenshot shot.png
     una_watch.py button R1 click
@@ -25,6 +26,7 @@ import os
 import posixpath
 import platform
 import re
+import shutil
 import string
 import struct
 import subprocess
@@ -722,6 +724,83 @@ def install(watch, uapp, folder=None, drive_arg=None, attempts=3):
     return watch_path
 
 
+def app_dir_of(app):
+    """The folder under Apps/ that holds an app from 'dev apps', or None if its path is not
+    Apps/<folder>/<file>."""
+    parts = app["path"].replace("\\", "/").split("/")
+    if len(parts) >= 3 and parts[-3].lower() == "apps" and folder_name_ok(parts[-2]):
+        return parts[-2]
+    return None
+
+
+def ask_yes_no(question):
+    """Ask on the terminal; anything but y/yes is no. With no terminal to ask on, an error:
+    nothing is deleted unasked."""
+    try:
+        answer = input(f"{question} [y/N] ")
+    except EOFError:
+        raise WatchError("uninstall asks for confirmation and there is no terminal to ask on")
+    return answer.strip().lower() in ("y", "yes")
+
+
+def uninstall(watch, query, drive_arg=None, confirm=ask_yes_no):
+    """Remove an app from the watch: delete its folder under Apps/ (the .uapp and every file
+    the app keeps there, settings included) over the USB drive, then restart the watch.
+
+    query is the app's name, PID or folder, as 'apps' lists them. Activity apps are refused,
+    and so is anything not in a folder directly under Apps/. confirm(question) must return
+    true, or nothing is touched. Returns the folder that was removed."""
+    if drive_arg is None and Watch.count_ports() > 1:
+        raise WatchError("more than one watch is connected: pass --drive to say which drive is "
+                         "this one's")
+    apps = watch.apps()
+    q = query.lower()
+    found = [a for a in apps
+             if q in (a["name"].lower(), a["pid"].lower(), (app_dir_of(a) or "").lower())]
+    if not found:
+        raise WatchError(f"no app called {query} on the watch")
+    folders = {app_dir_of(a) for a in found}
+    if len(folders) > 1:
+        raise WatchError(f"'{query}' matches more than one app ("
+                         + ", ".join(f"{a['name']} in {app_dir_of(a)}" for a in found)
+                         + "): use the folder name")
+    app = found[0]
+    folder = app_dir_of(app)
+    if folder is None:
+        raise WatchError(f"{app['name']} is not in a folder under Apps/ ({app['path']}): "
+                         "not removed")
+    if app["type"].lower() == "activity":
+        raise WatchError(f"{app['name']} is an activity app: not removed")
+    sharing = [a["name"] for a in apps if app_dir_of(a) == folder]
+
+    print(f"{app['name']} ({app['type']}), in Apps/{folder}")
+    if len(sharing) > 1:
+        print("  the folder also holds: " + ", ".join(n for n in sharing if n != app["name"]))
+    print("Removing it deletes the whole folder, including any settings the app saved there,")
+    print("and restarts the watch.")
+    if not confirm(f"Delete Apps/{folder} from the watch?"):
+        print("not removed")
+        return None
+
+    drive = open_drive(watch, drive_arg)
+    try:
+        target = drive / "Apps" / folder
+        # Only a real folder directly under the drive's Apps/: never a link, never anywhere else.
+        if not target.is_dir() or target.is_symlink() or target.parent.name.lower() != "apps":
+            raise WatchError(f"Apps/{folder} is not a folder on the watch's drive")
+        files = sorted(str(p.relative_to(target)) for p in target.rglob("*") if p.is_file())
+        shutil.rmtree(target)
+        print(f"deleted Apps/{folder}: " + (", ".join(files) if files else "(empty)"))
+    finally:
+        close_drive(watch, drive)
+
+    print("restarting the watch")
+    watch.restart()
+    if any(a["path"].lower() == app["path"].lower() for a in watch.apps()):
+        raise WatchError(f"{app['name']} is still in the watch's app list after the restart")
+    return folder
+
+
 def _remove_backups(watch, drive_arg, folder, backups):
     """Delete the backups once the watch has taken the new version. For a few seconds after
     the restart the watch refuses writes to its drive (Windows reports it as write-protected),
@@ -1359,6 +1438,10 @@ def main(argv=None):
     s.add_argument("uapp")
     s.add_argument("--folder", help="app folder under Apps/ (default: the app's folder, or its name)")
     s.add_argument("--drive", help="where the watch's drive is mounted (default: found by its label)")
+    s = sub.add_parser("uninstall", help="delete an app's folder from the watch (asks first), "
+                                         "restart the watch")
+    s.add_argument("app", help="the app's name, PID or folder, as 'apps' lists them")
+    s.add_argument("--drive", help="where the watch's drive is mounted (default: found by its label)")
     s = sub.add_parser("launch", help="go to the home screen, then start an app by name or pid")
     s.add_argument("app")
     s = sub.add_parser("stop", help="stop an app by name or pid")
@@ -1487,6 +1570,8 @@ def main(argv=None):
                 update_kernel(w, args.ota, args.drive)
             elif args.cmd == "install":
                 install(w, args.uapp, args.folder, args.drive)
+            elif args.cmd == "uninstall":
+                uninstall(w, args.app, args.drive)
             elif args.cmd == "launch":
                 w.show_home()
                 print(w.launch(args.app))

@@ -38,6 +38,7 @@ python3 Utilities/Scripts/una_watch/una_watch.py info
 |---|---|
 | `info`, `apps` | Check the connection, and list the installed apps: service PID, type, folder, name. |
 | `install FILE.uapp` | Copy the app to the watch over its USB drive, check the copy on the watch, and restart the watch so it finds the app. An update goes into the folder that already holds the app (matched by the app ID in the `.uapp`); a new app gets `Apps/<name>/`. `--folder` picks the folder, `--drive` the mount point. |
+| `uninstall APP` | Remove an app: show what will go (name, type, folder), ask `[y/N]`, then delete the app's whole `Apps/<folder>/` over the USB drive, settings the app saved there included, and restart the watch. `APP` is the name, PID or folder from `apps`. Activity apps are refused, and so is an app not in a folder directly under `Apps/`. With no terminal to ask on, nothing is deleted. `--drive` picks the mount point. |
 | `update-kernel FILE.ota` | Install watch firmware, as the phone app does: copy the `.ota` to `Update/` over the USB drive, check the copy, and hand it to the bootloader, which installs it on the restart that follows. The battery must be at least 10%. Prints the firmware version before and after. |
 | `home` | Close the USB drive and dismiss the charging screen, leaving the home screen. |
 | `launch APP` | `home`, then start an app by name or PID. |

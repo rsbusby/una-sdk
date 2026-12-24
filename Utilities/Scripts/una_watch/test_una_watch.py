@@ -584,6 +584,56 @@ def main():
         expect(not any(uw.folder_name_ok(n) for n in ("", "..", "a/b", "a\\b", "C:x", " x")),
                "folder names that are paths are refused")
 
+        # --- uninstalling ------------------------------------------------------
+        drive = tmp / "drive"
+        for rel in ("Apps/Timer/Timer_1.uapp", "Apps/Timer/timer.json", "Apps/Timer/._Timer_1.uapp",
+                    "Apps/Keep/Keep_1.uapp", "Apps/Run/Run_1.uapp"):
+            (drive / rel).parent.mkdir(parents=True, exist_ok=True)
+            (drive / rel).write_bytes(b"x")
+
+        class FakeWatch:
+            def __init__(self):
+                self.listed = [
+                    {"pid": "C674A000", "type": "utility", "id": "AA", "path": "/Apps/Timer/Timer_1.uapp", "name": "Timer"},
+                    {"pid": "11111111", "type": "glance", "id": "BB", "path": "/Apps/Keep/Keep_1.uapp", "name": "Keep Glance"},
+                    {"pid": "22222222", "type": "activity", "id": "CC", "path": "/Apps/Run/Run_1.uapp", "name": "Run"},
+                    {"pid": "33333333", "type": "utility", "id": "DD", "path": "/Sys/Odd/Odd_1.uapp", "name": "Odd"},
+                ]
+                self.restarts = 0
+
+            def apps(self):
+                return list(self.listed)
+
+            def restart(self, *a):
+                self.restarts += 1
+                self.listed = [a for a in self.listed if "/Timer/" not in a["path"]]
+
+        events = []
+        saved = uw.open_drive, uw.close_drive, uw.Watch.count_ports
+        uw.open_drive = lambda w, d=None: (events.append("open"), drive)[1]
+        uw.close_drive = lambda w, d: events.append("close")
+        uw.Watch.count_ports = staticmethod(lambda: 1)
+        try:
+            fw = FakeWatch()
+            expect(uw.uninstall(fw, "Timer", None, lambda q: False) is None and not events
+                   and (drive / "Apps/Timer/timer.json").exists() and fw.restarts == 0,
+                   "declining the question touches nothing, not even the drive")
+            for query, why in (("Nope", "an unknown app"), ("Run", "an activity app"),
+                               ("Odd", "an app outside Apps/<folder>")):
+                expect(raises(lambda: uw.uninstall(fw, query, None, lambda q: True), uw.WatchError)
+                       and not events, f"{why} is refused")
+            expect(uw.uninstall(fw, "c674a000", None, lambda q: True) == "Timer"
+                   and not (drive / "Apps/Timer").exists()
+                   and (drive / "Apps/Keep/Keep_1.uapp").exists()
+                   and (drive / "Apps/Run/Run_1.uapp").exists()
+                   and events == ["open", "close"] and fw.restarts == 1,
+                   "confirmed: only that app's folder goes, then the watch restarts")
+            expect(uw.app_dir_of({"path": "\\Apps\\Timer\\x.uapp"}) == "Timer"
+                   and uw.app_dir_of({"path": "/x.uapp"}) is None,
+                   "the folder is read from the app's path")
+        finally:
+            uw.open_drive, uw.close_drive, uw.Watch.count_ports = saved
+
     if failures:
         print(f"\n{len(failures)} failure(s)")
         return 1
