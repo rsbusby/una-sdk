@@ -1,0 +1,894 @@
+diff --git a/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/include/gui/model/Model.hpp b/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/include/gui/model/Model.hpp
+index 614d7f58..a5d23ce0 100644
+--- a/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/include/gui/model/Model.hpp
++++ b/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/include/gui/model/Model.hpp
+@@ -34,6 +34,18 @@ public:
+     /// Tell the service whether the compass face is up.
+     void setCompass(bool on);
+ 
++    /// Start (on) or cancel a GPS calibration.
++    void gpsCalibrate(bool on);
++
++    /// Forget the last run's GPS result, ahead of a new one.
++    void clearGpsStatus() { mState.gps = CustomMessage::GpsStatus::Off; }
++
++    /// Calibrate to an altitude the user entered, metres.
++    void setAltitude(float altitudeM);
++
++    /// Forget the calibration made on the watch.
++    void clearCalibration();
++
+     /// The last state from the service, so a screen can draw on first show.
+     const CustomMessage::AbcState& state() const { return mState; }
+ 
+diff --git a/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/include/gui/screens/MainScreen.hpp b/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/include/gui/screens/MainScreen.hpp
+index fc806367..bd8cc3c4 100644
+--- a/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/include/gui/screens/MainScreen.hpp
++++ b/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/include/gui/screens/MainScreen.hpp
+@@ -43,6 +43,21 @@ private:
+     static constexpr int kCardinals = 4;
+     static constexpr int kTicks     = 24;
+ 
++    /// What covers the faces: nothing, the altitude menu, a running GPS
++    /// calibration, or the altitude editor.
++    enum class Mode : uint8_t { FACES, MENU, GPS, EDIT };
++    enum Item : uint8_t { ITEM_GPS = 0, ITEM_SET, ITEM_RESET, ITEM_CLEAR, ITEM_COUNT };
++
++    void buildOverlay();
++    void setMode(Mode mode);
++    void drawOverlay(const CustomMessage::AbcState& s);
++    void onOverlayKey(uint8_t code);
++    void selectItem();
++    void notice(const char* text);
++    void stepAltitude(int direction);
++    void stopRepeat();
++    static void repeatCb(lv_timer_t* t);
++
+     void buildAltitude();
+     void buildBarometer();
+     void buildCompass();
+@@ -65,6 +80,19 @@ private:
+     lv_obj_t* mFace[FACE_COUNT] {};
+     uint8_t   mCurrent = ALTITUDE;
+ 
++    // Menu, GPS calibration and altitude editor
++    Mode      mMode        = Mode::FACES;
++    lv_obj_t* mOverlay     = nullptr;
++    lv_obj_t* mOverTitle   = nullptr;
++    lv_obj_t* mItem[ITEM_COUNT] {};
++    lv_obj_t* mBig         = nullptr;
++    lv_obj_t* mHint1       = nullptr;
++    lv_obj_t* mHint2       = nullptr;
++    uint8_t   mSelected    = ITEM_GPS;
++    long      mEditValue   = 0;        ///< In the units on screen.
++    int       mRepeatDir   = 0;
++    lv_timer_t* mRepeat    = nullptr;  ///< Runs while L1 or L2 is held in EDIT.
++
+     // Altitude
+     lv_obj_t* mAltValue   = nullptr;
+     lv_obj_t* mAltUnit    = nullptr;
+diff --git a/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/src/model/Model.cpp b/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/src/model/Model.cpp
+index b9d9070b..feaf7869 100644
+--- a/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/src/model/Model.cpp
++++ b/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/src/model/Model.cpp
+@@ -47,6 +47,21 @@ void Model::setCompass(bool on)
+     SDK::send_msg<CustomMessage::SetCompass>(mKernel, on);
+ }
+ 
++void Model::gpsCalibrate(bool on)
++{
++    SDK::send_msg<CustomMessage::GpsCalibrate>(mKernel, on);
++}
++
++void Model::setAltitude(float altitudeM)
++{
++    SDK::send_msg<CustomMessage::SetAltitude>(mKernel, altitudeM);
++}
++
++void Model::clearCalibration()
++{
++    SDK::send_msg<CustomMessage::ClearCalibration>(mKernel);
++}
++
+ bool Model::customMessageHandler(SDK::MessageBase* msg)
+ {
+     switch (msg->getType()) {
+diff --git a/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/src/screens/MainScreen.cpp b/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/src/screens/MainScreen.cpp
+index 0742148b..9b491fb6 100644
+--- a/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/src/screens/MainScreen.cpp
++++ b/Examples/Apps/ABC/Software/Apps/LVGL-GUI/gui/src/screens/MainScreen.cpp
+@@ -6,8 +6,9 @@
+  *
+  * The look is the UNA activity apps': an italic title over a grey rule,
+  * italic labels, SemiBold values, teal dividers, the face indicator on the
+- * left bezel and the button arcs where the buttons are. R1 (amber) resets
+- * the climb on the altitude face; R2 goes back.
++ * left bezel and the button arcs where the buttons are. R1 (amber) on the
++ * altitude face opens a menu: calibrate from GPS, enter the altitude, reset
++ * the climb, or clear the calibration. R2 goes back.
+  *
+  * On the compass face the mark at the top is the direction the forearm
+  * points. The rose turns underneath it, so N on the ring always points at
+@@ -36,9 +37,15 @@ namespace
+ {
+ constexpr uint32_t kNoticeMs   = 1500;
+ constexpr uint32_t kSlideMs    = 300;
++constexpr uint32_t kHoldMs     = 400;   ///< Before a held button repeats.
++constexpr uint32_t kRepeatMs   = 80;
++constexpr long     kStepMetres = 5;
++constexpr long     kStepFeet   = 10;
+ constexpr float    kFeetPerM   = 3.28084f;
+ constexpr float    kInHgPerHpa = 0.0295300f;
+ 
++const char* const kItems[] = { "GPS calibrate", "Set altitude", "Reset climb", "Clear calibration" };
++
+ const char* const kTitles[MainScreen::FACE_COUNT] = { "ALTITUDE", "BAROMETER", "COMPASS" };
+ 
+ // Shared layout of the two number faces, after the activity apps' lap face.
+@@ -109,6 +116,7 @@ MainScreen::MainScreen(Model& model)
+     mTitle   = std::make_unique<SDK::LVGL::Title>(mRoot, &poppins_italic_18, kTitles[ALTITUDE]);
+     mScroll  = std::make_unique<SDK::LVGL::ScrollIndicator>(mRoot, SDK::LVGL::ScrollIndicator::kSmall);
+     mScroll->setCount(FACE_COUNT);
++    buildOverlay();
+     mButtons = std::make_unique<Buttons>(mRoot);
+ 
+     mModel.bind(this);
+@@ -121,6 +129,7 @@ MainScreen::~MainScreen()
+     if (mNotice) {
+         lv_timer_delete(mNotice);
+     }
++    stopRepeat();
+     mModel.bind(nullptr);
+     lv_obj_delete(mRoot);
+ }
+@@ -209,6 +218,10 @@ void MainScreen::keyEventCb(lv_event_t* e)
+ void MainScreen::onKey(uint8_t code)
+ {
+     namespace Btn = SDK::GUI::Button;
++    if (mMode != Mode::FACES) {
++        onOverlayKey(code);
++        return;
++    }
+     switch (code) {
+         case Btn::L1:
+             showFace(static_cast<uint8_t>((mCurrent + FACE_COUNT - 1) % FACE_COUNT), -1);
+@@ -217,15 +230,9 @@ void MainScreen::onKey(uint8_t code)
+             showFace(static_cast<uint8_t>((mCurrent + 1) % FACE_COUNT), +1);
+             break;
+         case Btn::R1:
+-            if (mCurrent != ALTITUDE) {
+-                break;
+-            }
+-            mModel.resetSession();
+-            lv_label_set_text(mAltNote, "Reset");
+-            if (mNotice) {
+-                lv_timer_reset(mNotice);
+-            } else {
+-                mNotice = lv_timer_create(&MainScreen::noticeEndCb, kNoticeMs, this);
++            if (mCurrent == ALTITUDE) {
++                mSelected = ITEM_GPS;
++                setMode(Mode::MENU);
+             }
+             break;
+         case Btn::R2:
+@@ -237,6 +244,204 @@ void MainScreen::onKey(uint8_t code)
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Menu, GPS calibration and altitude editor
++
++void MainScreen::buildOverlay()
++{
++    mOverlay = Draw::box(mRoot, 0, 0, 240, 240, Color::BLACK, 0);
++    mOverTitle = Draw::label(mOverlay, &poppins_italic_18, "", 40, 22, 160);
++    for (int i = 0; i < ITEM_COUNT; ++i) {
++        mItem[i] = Draw::label(mOverlay, &poppins_semibold_20, kItems[i], 20, 62 + i * 36, 200);
++    }
++    mBig   = Draw::label(mOverlay, &poppins_semibold_40, "", 20, 74, 200);
++    mHint1 = Draw::label(mOverlay, &poppins_regular_18, "", 20, 140, 200);
++    mHint2 = Draw::label(mOverlay, &poppins_italic_18, "", 30, 170, 180,
++                         LV_TEXT_ALIGN_CENTER, Color::YELLOW_DARK);
++    Draw::setHidden(mOverlay, true);
++}
++
++void MainScreen::setMode(Mode mode)
++{
++    stopRepeat();
++    mMode = mode;
++    Draw::setHidden(mOverlay, mode == Mode::FACES);
++    switch (mode) {
++        case Mode::MENU:
++            mButtons->set(Buttons::WHITE, Buttons::WHITE, Buttons::AMBER, Buttons::WHITE);
++            break;
++        case Mode::GPS:
++            mButtons->set(Buttons::NONE, Buttons::NONE, Buttons::NONE, Buttons::WHITE);
++            break;
++        case Mode::EDIT:
++            mButtons->set(Buttons::WHITE, Buttons::WHITE, Buttons::GREEN, Buttons::WHITE);
++            break;
++        case Mode::FACES:
++            showFace(mCurrent, 0);
++            return;
++    }
++    drawOverlay(mModel.state());
++}
++
++void MainScreen::drawOverlay(const CustomMessage::AbcState& s)
++{
++    using CustomMessage::GpsStatus;
++
++    const bool menu = (mMode == Mode::MENU);
++    for (int i = 0; i < ITEM_COUNT; ++i) {
++        // Clearing is only offered when there is something to clear.
++        Draw::setHidden(mItem[i], !menu || (i == ITEM_CLEAR && !s.userCalibrated));
++        lv_obj_set_style_text_color(mItem[i],
++                lv_color_hex(i == mSelected ? 0xFFAA00 : 0xFFFFFF), 0);
++    }
++    Draw::setHidden(mBig, menu);
++    Draw::setHidden(mHint1, menu);
++    Draw::setHidden(mHint2, menu);
++
++    char text[24];
++    if (mMode == Mode::MENU) {
++        lv_label_set_text(mOverTitle, "ALTITUDE");
++    } else if (mMode == Mode::EDIT) {
++        lv_label_set_text(mOverTitle, "SET ALTITUDE");
++        std::snprintf(text, sizeof(text), "%ld %s", mEditValue, s.imperial ? "ft" : "m");
++        lv_label_set_text(mBig, text);
++        lv_label_set_text(mHint1, "L1 up, L2 down");
++        lv_label_set_text(mHint2, "R1 to save");
++    } else if (mMode == Mode::GPS) {
++        lv_label_set_text(mOverTitle, "GPS CALIBRATE");
++        if (s.gps == GpsStatus::Averaging) {
++            std::snprintf(text, sizeof(text), "%u%%", static_cast<unsigned>(s.gpsPercent));
++            lv_label_set_text(mBig, text);
++            lv_label_set_text(mHint1, "Averaging");
++            lv_label_set_text(mHint2, "Keep still");
++        } else if (s.gps == GpsStatus::Failed) {
++            lv_label_set_text(mBig, "--");
++            lv_label_set_text(mHint1, "No GPS fix");
++            lv_label_set_text(mHint2, "Try in open sky");
++        } else {
++            lv_label_set_text(mBig, "...");
++            lv_label_set_text(mHint1, "Searching");
++            lv_label_set_text(mHint2, "Go outdoors");
++        }
++    }
++}
++
++void MainScreen::onOverlayKey(uint8_t code)
++{
++    namespace Btn = SDK::GUI::Button;
++    const int count = mModel.state().userCalibrated ? ITEM_COUNT : ITEM_COUNT - 1;
++
++    switch (mMode) {
++        case Mode::MENU:
++            if (code == Btn::L1) {
++                mSelected = static_cast<uint8_t>((mSelected + count - 1) % count);
++                drawOverlay(mModel.state());
++            } else if (code == Btn::L2) {
++                mSelected = static_cast<uint8_t>((mSelected + 1) % count);
++                drawOverlay(mModel.state());
++            } else if (code == Btn::R1) {
++                selectItem();
++            } else if (code == Btn::R2) {
++                setMode(Mode::FACES);
++            }
++            break;
++
++        case Mode::GPS:
++            if (code == Btn::R2) {
++                mModel.gpsCalibrate(false);
++                setMode(Mode::FACES);
++            }
++            break;
++
++        case Mode::EDIT:
++            if (code == Btn::L1) {
++                stepAltitude(+1);
++            } else if (code == Btn::L2) {
++                stepAltitude(-1);
++            } else if (code == Btn::L1_PRESS || code == Btn::L2_PRESS) {
++                stopRepeat();
++                mRepeatDir = (code == Btn::L1_PRESS) ? +1 : -1;
++                mRepeat = lv_timer_create(&MainScreen::repeatCb, kHoldMs, this);
++            } else if (code == Btn::L1_RELEASE || code == Btn::L2_RELEASE) {
++                stopRepeat();
++            } else if (code == Btn::R1) {
++                const float value = static_cast<float>(mEditValue);
++                mModel.setAltitude(mModel.state().imperial ? value / kFeetPerM : value);
++                setMode(Mode::FACES);
++                notice("Calibrated");
++            } else if (code == Btn::R2) {
++                setMode(Mode::FACES);
++            }
++            break;
++
++        default:
++            break;
++    }
++}
++
++void MainScreen::selectItem()
++{
++    const CustomMessage::AbcState& s = mModel.state();
++    switch (mSelected) {
++        case ITEM_GPS:
++            // The state still holds the last run's result until the service
++            // answers; drawOverlay() must not read it as this run's.
++            mModel.clearGpsStatus();
++            mModel.gpsCalibrate(true);
++            setMode(Mode::GPS);
++            break;
++        case ITEM_SET: {
++            const long step = s.imperial ? kStepFeet : kStepMetres;
++            const long now = s.hasAltitude ? toUnits(s.altitudeM, s.imperial) : 0;
++            mEditValue = std::lround(static_cast<double>(now) / step) * step;
++            setMode(Mode::EDIT);
++        } break;
++        case ITEM_RESET:
++            mModel.resetSession();
++            setMode(Mode::FACES);
++            notice("Reset");
++            break;
++        case ITEM_CLEAR:
++            mModel.clearCalibration();
++            setMode(Mode::FACES);
++            notice("Cleared");
++            break;
++        default:
++            break;
++    }
++}
++
++void MainScreen::notice(const char* text)
++{
++    lv_label_set_text(mAltNote, text);
++    if (mNotice) {
++        lv_timer_reset(mNotice);
++    } else {
++        mNotice = lv_timer_create(&MainScreen::noticeEndCb, kNoticeMs, this);
++    }
++}
++
++void MainScreen::stepAltitude(int direction)
++{
++    mEditValue += direction * (mModel.state().imperial ? kStepFeet : kStepMetres);
++    drawOverlay(mModel.state());
++}
++
++void MainScreen::stopRepeat()
++{
++    if (mRepeat) {
++        lv_timer_delete(mRepeat);
++        mRepeat = nullptr;
++    }
++}
++
++void MainScreen::repeatCb(lv_timer_t* t)
++{
++    auto* self = static_cast<MainScreen*>(lv_timer_get_user_data(t));
++    lv_timer_set_period(t, kRepeatMs);
++    self->stepAltitude(self->mRepeatDir);
++}
++
+ void MainScreen::noticeEndCb(lv_timer_t* t)
+ {
+     auto* self = static_cast<MainScreen*>(lv_timer_get_user_data(t));
+@@ -277,6 +482,12 @@ void MainScreen::showFace(uint8_t face, int direction)
+ void MainScreen::onState(const CustomMessage::AbcState& state)
+ {
+     show(state);
++    if (mMode == Mode::GPS && state.gps == CustomMessage::GpsStatus::Done) {
++        setMode(Mode::FACES);
++        notice("Calibrated");
++    } else if (mMode != Mode::FACES) {
++        drawOverlay(state);
++    }
+ }
+ 
+ void MainScreen::show(const CustomMessage::AbcState& s)
+diff --git a/Examples/Apps/ABC/Software/Libs/Header/AltitudeTracker.hpp b/Examples/Apps/ABC/Software/Libs/Header/AltitudeTracker.hpp
+index 2ec04f09..743f005a 100644
+--- a/Examples/Apps/ABC/Software/Libs/Header/AltitudeTracker.hpp
++++ b/Examples/Apps/ABC/Software/Libs/Header/AltitudeTracker.hpp
+@@ -47,6 +47,20 @@ public:
+         return 44330.0f * (1.0f - std::pow(pressurePa / seaLevelPa, 1.0f / 5.255877f));
+     }
+ 
++    /**
++     * @brief   The sea-level reference that puts a pressure at an altitude.
++     * @retval  Pa; NaN if the pressure is not positive or the altitude is
++     *          beyond what the formula covers.
++     */
++    static float seaLevelPa(float pressurePa, float altitudeM)
++    {
++        const float ratio = 1.0f - altitudeM / 44330.0f;
++        if (!(pressurePa > 0.0f) || !(ratio > 0.0f)) {
++            return std::nanf("");
++        }
++        return pressurePa / std::pow(ratio, 5.255877f);
++    }
++
+     /// Smallest change counted as climbing or descending, metres.
+     static constexpr float kStepM = 3.0f;
+ 
+diff --git a/Examples/Apps/ABC/Software/Libs/Header/Commands.hpp b/Examples/Apps/ABC/Software/Libs/Header/Commands.hpp
+index 143eebf0..646e0ae1 100644
+--- a/Examples/Apps/ABC/Software/Libs/Header/Commands.hpp
++++ b/Examples/Apps/ABC/Software/Libs/Header/Commands.hpp
+@@ -28,6 +28,9 @@ constexpr SDK::MessageType::Type ABC_UPDATE    = 0x00000001;
+ // GUI --> Service
+ constexpr SDK::MessageType::Type RESET_SESSION = 0x00000010;
+ constexpr SDK::MessageType::Type SET_COMPASS   = 0x00000011;
++constexpr SDK::MessageType::Type GPS_CALIBRATE = 0x00000012;
++constexpr SDK::MessageType::Type SET_ALTITUDE  = 0x00000013;
++constexpr SDK::MessageType::Type CLEAR_CALIBRATION = 0x00000014;
+ 
+ /// Why there is, or is not, a bearing to show.
+ enum class HeadingStatus : uint8_t {
+@@ -38,6 +41,15 @@ enum class HeadingStatus : uint8_t {
+     Off,            ///< The compass face is not up, so the magnetometer is off.
+ };
+ 
++/// Where a GPS calibration has got to.
++enum class GpsStatus : uint8_t {
++    Off = 0,    ///< None running.
++    Searching,  ///< No good fix yet.
++    Averaging,  ///< Good fixes arriving; see gpsPercent.
++    Done,       ///< Calibrated.
++    Failed,     ///< No good fix in time.
++};
++
+ /// Everything the three faces need to draw one frame.
+ struct AbcState {
+     // Altimeter
+@@ -61,7 +73,11 @@ struct AbcState {
+     bool  standardReference;
+     bool  imperial;         ///< Show feet instead of metres.
+     HeadingStatus heading;
+-    uint8_t reserved[2];
++    /// True while a calibration made on the watch is in use.
++    bool  userCalibrated;
++    GpsStatus gps;
++    uint8_t gpsPercent;     ///< 0 to 100 while Averaging.
++    uint8_t reserved[3];
+ };
+ 
+ /// Service --> GUI: a new state.
+@@ -93,6 +109,35 @@ struct SetCompass : public SDK::MessageBase {
+     {}
+ };
+ 
++/// GUI --> Service: start (on) or cancel a GPS calibration.
++struct GpsCalibrate : public SDK::MessageBase {
++    bool on;
++    uint8_t reserved[3];
++
++    explicit GpsCalibrate(bool on_ = false)
++        : SDK::MessageBase(GPS_CALIBRATE)
++        , on(on_)
++        , reserved {}
++    {}
++};
++
++/// GUI --> Service: the user says the watch is at this altitude now.
++struct SetAltitude : public SDK::MessageBase {
++    float altitudeM;
++
++    explicit SetAltitude(float altitudeM_ = 0.0f)
++        : SDK::MessageBase(SET_ALTITUDE)
++        , altitudeM(altitudeM_)
++    {}
++};
++
++/// GUI --> Service: forget the calibration made on the watch.
++struct ClearCalibration : public SDK::MessageBase {
++    ClearCalibration()
++        : SDK::MessageBase(CLEAR_CALIBRATION)
++    {}
++};
++
+ static_assert(sizeof(AbcUpdate)    <= 256, "message larger than the kernel's pool block");
+ static_assert(sizeof(ResetSession) <= 256, "message larger than the kernel's pool block");
+ static_assert(sizeof(SetCompass)   <= 256, "message larger than the kernel's pool block");
+diff --git a/Examples/Apps/ABC/Software/Libs/Header/GpsCalibrator.hpp b/Examples/Apps/ABC/Software/Libs/Header/GpsCalibrator.hpp
+new file mode 100644
+index 00000000..b282dfbc
+--- /dev/null
++++ b/Examples/Apps/ABC/Software/Libs/Header/GpsCalibrator.hpp
+@@ -0,0 +1,70 @@
++/**
++ ******************************************************************************
++ * @file    GpsCalibrator.hpp
++ * @brief   Turns a run of GPS fixes into one altitude to calibrate against.
++ *
++ * GNSS altitude is poor for the first seconds of a fix and noisy after, so the
++ * first good fixes are thrown away and the following ones averaged. A fix is
++ * good when the receiver says it is valid and its HDOP is small enough.
++ *
++ * Plain arithmetic with no clock, sensor or thread, so it is tested on the
++ * host (Tests/Host/apps/ABC).
++ ******************************************************************************
++ */
++
++#ifndef GPS_CALIBRATOR_HPP
++#define GPS_CALIBRATOR_HPP
++
++#include <cmath>
++#include <cstdint>
++
++class GpsCalibrator
++{
++public:
++    /// Good fixes discarded while the altitude settles.
++    static constexpr uint32_t kSettleFixes = 10;
++    /// Good fixes averaged after that.
++    static constexpr uint32_t kAverageFixes = 30;
++    /// Largest horizontal dilution of precision accepted.
++    static constexpr float kMaxHdop = 2.5f;
++    /// Give up after this long, ms.
++    static constexpr uint32_t kTimeoutMs = 180000;
++
++    void start(uint32_t nowMs)
++    {
++        mStartMs = nowMs;
++        mGood = 0;
++        mSumM = 0.0f;
++    }
++
++    void add(bool valid, float hdop, float altitudeM)
++    {
++        if (done() || !valid || !(hdop > 0.0f) || hdop > kMaxHdop || !std::isfinite(altitudeM)) {
++            return;
++        }
++        if (mGood >= kSettleFixes) {
++            mSumM += altitudeM;
++        }
++        ++mGood;
++    }
++
++    bool done() const { return mGood >= kSettleFixes + kAverageFixes; }
++    bool searching() const { return mGood == 0; }
++    bool timedOut(uint32_t nowMs) const { return !done() && nowMs - mStartMs >= kTimeoutMs; }
++
++    /// Share of the fixes needed that have arrived, 0 to 100.
++    uint8_t percent() const
++    {
++        return static_cast<uint8_t>(mGood * 100 / (kSettleFixes + kAverageFixes));
++    }
++
++    /// The averaged altitude, metres; valid once done().
++    float altitudeM() const { return mSumM / static_cast<float>(kAverageFixes); }
++
++private:
++    uint32_t mStartMs = 0;
++    uint32_t mGood = 0;
++    float    mSumM = 0.0f;
++};
++
++#endif // GPS_CALIBRATOR_HPP
+diff --git a/Examples/Apps/ABC/Software/Libs/Header/Service.hpp b/Examples/Apps/ABC/Software/Libs/Header/Service.hpp
+index 79e67199..215ffe61 100644
+--- a/Examples/Apps/ABC/Software/Libs/Header/Service.hpp
++++ b/Examples/Apps/ABC/Software/Libs/Header/Service.hpp
+@@ -11,6 +11,7 @@
+ 
+ #include "AltitudeTracker.hpp"
+ #include "Commands.hpp"
++#include "GpsCalibrator.hpp"
+ #include "HeadingFilter.hpp"
+ 
+ #include "SDK/Kernel/KernelProviderService.hpp"
+@@ -35,11 +36,19 @@ private:
+     void onPressure(SDK::Sensor::DataBatch &data);
+     bool onMagneticField(SDK::Sensor::DataBatch &data);
+     void sendUpdate();
++    void startGps();
++    void stopGps();
++    void onGps(SDK::Sensor::DataBatch &data);
++    /// Take the watch to be at @p altitudeM now; false without a pressure.
++    bool calibrateTo(float altitudeM);
++    void loadCalibration();
++    void saveCalibration();
+ 
+     SDK::Kernel             &mKernel;
+     SDK::Sensor::Connection  mSensorPressure;
+     SDK::Sensor::Connection  mSensorMag;
+     SDK::Sensor::Connection  mSensorAccel;
++    SDK::Sensor::Connection  mSensorGps;
+ 
+     AltitudeTracker mTracker;
+     HeadingFilter   mFilter;
+@@ -65,6 +74,12 @@ private:
+     bool  mCompassOn;
+     CustomMessage::HeadingStatus mHeading;
+ 
++    // Calibration made on the watch: a sea-level reference that replaces the
++    // kernel's, Pa; 0 when there is none.
++    float                    mUserSeaLevelPa = 0.0f;
++    GpsCalibrator            mCalibrator;
++    CustomMessage::GpsStatus mGps = CustomMessage::GpsStatus::Off;
++
+     bool  mGUIStarted;
+ };
+ 
+diff --git a/Examples/Apps/ABC/Software/Libs/Sources/Service.cpp b/Examples/Apps/ABC/Software/Libs/Sources/Service.cpp
+index f9f5a0ef..8e1e3954 100644
+--- a/Examples/Apps/ABC/Software/Libs/Sources/Service.cpp
++++ b/Examples/Apps/ABC/Software/Libs/Sources/Service.cpp
+@@ -9,7 +9,8 @@
+  * the reference location the phone app sends; until one has arrived it is the
+  * standard atmosphere, and the screen says so. The kernel's ALTIMETER channel
+  * is not used: it is the standard-atmosphere pressure altitude and does not
+- * take P0. Because the altitude and its reference come from the same sample,
++ * take P0. A calibration made on the watch (from GPS, or an altitude the user
++ * enters) replaces the watch's P0 until it is cleared. Because the altitude and its reference come from the same sample,
+  * a new reference is known the moment it applies, and the tracker is moved by
+  * exactly the change instead of counting it as a climb.
+  *
+@@ -27,6 +28,7 @@
+ #include "SDK/Messages/MessageGuard.hpp"
+ #include "SDK/Messages/SensorLayerMessages.hpp"
+ #include "SDK/SensorLayer/DataParsers/SensorDataParserAccelerometer.hpp"
++#include "SDK/SensorLayer/DataParsers/SensorDataParserGpsLocation.hpp"
+ #include "SDK/SensorLayer/DataParsers/SensorDataParserMagneticField.hpp"
+ #include "SDK/SensorLayer/DataParsers/SensorDataParserPressure.hpp"
+ 
+@@ -54,6 +56,12 @@ constexpr float kP0ChangePa = 0.5f;
+ /// value weighs 1 - kAltAlpha.
+ constexpr float kAltAlpha = 0.3f;
+ 
++/// One GPS fix a second while calibrating.
++constexpr float kGpsPeriodMs = 1000.0f;
++
++/// Where the calibration made on the watch is kept.
++constexpr char kCalibrationFile[] = "calibration.bin";
++
+ } // namespace
+ 
+ Service::Service(SDK::Kernel &kernel)
+@@ -61,6 +69,7 @@ Service::Service(SDK::Kernel &kernel)
+     , mSensorPressure(SDK::Sensor::Type::PRESSURE, kBaroPeriodMs, 0)
+     , mSensorMag(SDK::Sensor::Type::MAGNETIC_FIELD, kCompassPeriodMs, 0)
+     , mSensorAccel(SDK::Sensor::Type::ACCELEROMETER, kCompassPeriodMs, 0)
++    , mSensorGps(SDK::Sensor::Type::GPS_LOCATION, kGpsPeriodMs, 0)
+     , mSeaLevelPa(0.0f)
+     , mSmoothedAltM(0.0f)
+     , mHasSmoothed(false)
+@@ -132,12 +141,42 @@ void Service::run()
+                 sendUpdate();
+                 break;
+ 
++            case CustomMessage::GPS_CALIBRATE:
++                if (static_cast<CustomMessage::GpsCalibrate *>(msg)->on) {
++                    startGps();
++                } else {
++                    stopGps();
++                    mGps = CustomMessage::GpsStatus::Off;
++                }
++                sendUpdate();
++                break;
++
++            case CustomMessage::SET_ALTITUDE:
++                calibrateTo(static_cast<CustomMessage::SetAltitude *>(msg)->altitudeM);
++                sendUpdate();
++                break;
++
++            case CustomMessage::CLEAR_CALIBRATION:
++                mUserSeaLevelPa = 0.0f;
++                saveCalibration();
++                sendUpdate();
++                break;
++
+             default:
+                 break;
+             }
+ 
+             mKernel.comm.releaseMessage(msg);
+         }
++
++        // Checked on every turn: without a fix there is no sample to do it on.
++        const bool running = mGps == CustomMessage::GpsStatus::Searching
++                          || mGps == CustomMessage::GpsStatus::Averaging;
++        if (running && mCalibrator.timedOut(mKernel.sys.getTimeMs())) {
++            stopGps();
++            mGps = CustomMessage::GpsStatus::Failed;
++            sendUpdate();
++        }
+     }
+ }
+ 
+@@ -156,12 +195,14 @@ void Service::connectBarometer()
+     mHasPressure = false;
+     mHasSmoothed = false;
+     mSeaLevelPa = 0.0f;
++    loadCalibration();
+     mSensorPressure.connect();
+ }
+ 
+ void Service::disconnectAll()
+ {
+     setCompass(false);
++    stopGps();
+     mSensorPressure.disconnect();
+ }
+ 
+@@ -196,6 +237,11 @@ void Service::onSdlNewData(uint16_t handle, SDK::Sensor::DataBatch &data)
+         return;
+     }
+ 
++    if (mSensorGps.matchesDriver(handle)) {
++        onGps(data);
++        return;
++    }
++
+     if (mSensorAccel.matchesDriver(handle)) {
+         // The newest sample: gravity from a moment ago is the attitude of a
+         // moment ago.
+@@ -234,6 +280,10 @@ void Service::onPressure(SDK::Sensor::DataBatch &data)
+             p0 = kStandardSeaLevelPa;
+         }
+         mStandardReference = std::fabs(p0 - kStandardSeaLevelPa) < kP0ChangePa;
++        if (mUserSeaLevelPa > 0.0f) {
++            p0 = mUserSeaLevelPa;
++            mStandardReference = false;
++        }
+ 
+         // A new reference: the same air now reads at another altitude. Move
+         // what is kept by exactly that, at this pressure, so it is not
+@@ -327,6 +377,93 @@ bool Service::onMagneticField(SDK::Sensor::DataBatch &data)
+     return moved;
+ }
+ 
++void Service::startGps()
++{
++    mCalibrator.start(mKernel.sys.getTimeMs());
++    mGps = CustomMessage::GpsStatus::Searching;
++    mSensorGps.connect();
++}
++
++void Service::stopGps()
++{
++    if (mSensorGps.isConnected()) {
++        mSensorGps.disconnect();
++    }
++}
++
++void Service::onGps(SDK::Sensor::DataBatch &data)
++{
++    if (mGps != CustomMessage::GpsStatus::Searching
++        && mGps != CustomMessage::GpsStatus::Averaging) {
++        return;
++    }
++
++    for (size_t i = 0; i < data.size(); ++i) {
++        SDK::SensorDataParser::GpsLocation parser(data[i]);
++        if (parser.isDataValid()) {
++            mCalibrator.add(parser.isCoordinatesValid(), parser.getPrecision(),
++                            parser.getAltitude());
++        }
++    }
++
++    if (mCalibrator.done()) {
++        stopGps();
++        mGps = calibrateTo(mCalibrator.altitudeM()) ? CustomMessage::GpsStatus::Done
++                                                    : CustomMessage::GpsStatus::Failed;
++    } else if (!mCalibrator.searching()) {
++        mGps = CustomMessage::GpsStatus::Averaging;
++    }
++    sendUpdate();
++}
++
++bool Service::calibrateTo(float altitudeM)
++{
++    if (!mHasPressure) {
++        return false;
++    }
++    const float p0 = AltitudeTracker::seaLevelPa(mPressureHpa * 100.0f, altitudeM);
++    if (!std::isfinite(p0)) {
++        return false;
++    }
++    // Takes effect with the next pressure sample, which moves the tracker by
++    // the change, as for a new reference from the phone.
++    mUserSeaLevelPa = p0;
++    saveCalibration();
++    LOG_INFO("calibrated on the watch\n");
++    return true;
++}
++
++void Service::loadCalibration()
++{
++    mUserSeaLevelPa = 0.0f;
++    auto file = mKernel.fs.file(kCalibrationFile);
++    if (!file || !file->exist() || !file->open()) {
++        return;
++    }
++    float p0 = 0.0f;
++    size_t br = 0;
++    if (file->read(reinterpret_cast<char *>(&p0), sizeof(p0), br) && br == sizeof(p0)
++        && std::isfinite(p0) && p0 > 0.0f) {
++        mUserSeaLevelPa = p0;
++    }
++    file->close();
++}
++
++void Service::saveCalibration()
++{
++    auto file = mKernel.fs.file(kCalibrationFile);
++    if (!file || !file->open(true, true)) {
++        LOG_ERROR("cannot save the calibration\n");
++        return;
++    }
++    size_t bw = 0;
++    if (!file->write(reinterpret_cast<const char *>(&mUserSeaLevelPa),
++                     sizeof(mUserSeaLevelPa), bw) || bw != sizeof(mUserSeaLevelPa)) {
++        LOG_ERROR("cannot save the calibration\n");
++    }
++    file->close();
++}
++
+ void Service::sendUpdate()
+ {
+     if (!mGUIStarted) {
+@@ -348,6 +485,9 @@ void Service::sendUpdate()
+     s.pressureHpa = mPressureHpa;
+     s.startPressureHpa = mStartPressureHpa;
+     s.standardReference = mStandardReference;
++    s.userCalibrated = mUserSeaLevelPa > 0.0f;
++    s.gps = mGps;
++    s.gpsPercent = mCalibrator.percent();
+     s.imperial = mImperial;
+     s.headingDeg = mFilter.reported();
+     s.heading = mHeading;
+diff --git a/Tests/Host/apps/ABC/GpsCalibrator_test.cpp b/Tests/Host/apps/ABC/GpsCalibrator_test.cpp
+new file mode 100644
+index 00000000..a9b67960
+--- /dev/null
++++ b/Tests/Host/apps/ABC/GpsCalibrator_test.cpp
+@@ -0,0 +1,44 @@
++#include <gtest/gtest.h>
++
++#include "AltitudeTracker.hpp"
++#include "GpsCalibrator.hpp"
++
++namespace {
++constexpr uint32_t kNeeded = GpsCalibrator::kSettleFixes + GpsCalibrator::kAverageFixes;
++}
++
++TEST(GpsCalibrator, AveragesAfterSettling)
++{
++    GpsCalibrator c;
++    c.start(0);
++    for (uint32_t i = 0; i < GpsCalibrator::kSettleFixes; ++i) {
++        c.add(true, 1.0f, 9000.0f);
++    }
++    for (uint32_t i = 0; i < GpsCalibrator::kAverageFixes; ++i) {
++        EXPECT_FALSE(c.done());
++        c.add(true, 1.0f, (i % 2) ? 210.0f : 190.0f);
++    }
++    ASSERT_TRUE(c.done());
++    EXPECT_NEAR(c.altitudeM(), 200.0f, 0.01f);
++    EXPECT_EQ(c.percent(), 100);
++}
++
++TEST(GpsCalibrator, IgnoresBadFixes)
++{
++    GpsCalibrator c;
++    c.start(0);
++    for (uint32_t i = 0; i < kNeeded; ++i) {
++        c.add(false, 1.0f, 100.0f);
++        c.add(true, 0.0f, 100.0f);
++        c.add(true, 9.0f, 100.0f);
++    }
++    EXPECT_TRUE(c.searching());
++    EXPECT_FALSE(c.timedOut(GpsCalibrator::kTimeoutMs - 1));
++    EXPECT_TRUE(c.timedOut(GpsCalibrator::kTimeoutMs));
++}
++
++TEST(SeaLevelPa, PutsThePressureAtTheAltitude)
++{
++    const float p0 = AltitudeTracker::seaLevelPa(95000.0f, 650.0f);
++    EXPECT_NEAR(AltitudeTracker::altitudeM(95000.0f, p0), 650.0f, 0.1f);
++}
